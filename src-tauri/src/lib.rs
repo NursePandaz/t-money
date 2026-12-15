@@ -20,6 +20,7 @@ pub mod region;
 pub mod simplefin;
 pub mod schedule;
 mod state;
+mod private_files;
 
 use state::AppState;
 use tauri::{Emitter, Manager};
@@ -487,7 +488,10 @@ pub fn run() {
                 }
             }
 
+            let cache = scratch.clone().unwrap_or_else(|| handle.path().app_cache_dir().unwrap_or_else(|_| config_dir.clone()));
             app.manage(AppState {
+                previews: private_files::Previews::new(&cache),
+                ledger_generation: Default::default(),
                 pool: std::sync::Mutex::new(pool),
                 db_path: std::sync::Mutex::new(path),
                 key_account: std::sync::Mutex::new(key_account),
@@ -729,7 +733,10 @@ pub fn run() {
         // A `VACUUM INTO` of a file this size is well under a second; the
         // switch is off by default and in Settings for anyone it is not.
         .run(|app, event| match event {
-            tauri::RunEvent::ExitRequested { .. } => backup_on_exit(app),
+            tauri::RunEvent::ExitRequested { .. } => {
+                backup_on_exit(app);
+                app.state::<AppState>().previews.cleanup();
+            }
             // A .tmny double-clicked in Finder, at launch or while running.
             #[cfg(target_os = "macos")]
             tauri::RunEvent::Opened { urls } => {
