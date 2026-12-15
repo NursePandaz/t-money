@@ -15,6 +15,9 @@ use std::sync::Mutex;
 /// applied per-connection by the pool.
 pub struct AppState {
     pub pool: Mutex<Option<DbPool>>,
+    // Read and advanced while the pool is locked, including same-path restores.
+    pub ledger_generation: std::sync::atomic::AtomicU64,
+    pub previews: crate::private_files::Previews,
     /// The file that is open NOW. Behind a lock because File → Open
     /// swaps it at runtime — the pool already worked that way, and the path
     /// beside it was the thing that could not move.

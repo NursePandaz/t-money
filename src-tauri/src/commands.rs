@@ -37,6 +37,7 @@ use crate::prices;
 use crate::state::AppState;
 use rusqlite::OptionalExtension;
 use tauri::State;
+use std::sync::atomic::Ordering;
 
 /// Lock the pool and hand back a live connection. The guard must outlive the
 /// connection, so callers keep `guard` in scope until the query completes.
@@ -131,6 +132,7 @@ fn rebuild_pool(state: &State<AppState>) -> Result<(), String> {
         .pool
         .lock()
         .map_err(|_| "state lock poisoned".to_string())?;
+    state.ledger_generation.fetch_add(1, Ordering::Relaxed);
     *guard = Some(pool);
     Ok(())
 }
@@ -345,14 +347,28 @@ fn simplefin_entry(conn: &queries::Conn) -> Result<Option<String>, String> {
     Ok(queries::simplefin_connection_id(conn)?.map(|id| format!("simplefin:{id}")))
 }
 
-fn simplefin_access(state: &State<AppState>) -> Result<crate::simplefin::Access, String> {
-    let entry = {
-        let (_g, conn) = with_conn(state)?;
-        simplefin_entry(&conn)?
-    };
-    match entry.filter(|e| keyring::has_key_in(e)) {
-        Some(e) => crate::simplefin::parse_access(&keyring::get_key_in(&e)?),
-        None => Err("This file is not connected to SimpleFIN on this computer. Paste a setup token in Settings → Money → Bank sync.".to_string()),
+/// Captured and checked under the same pool lock as each associated database operation.
+#[derive(PartialEq)]
+struct BankSession {
+    generation: u64,
+    entry: Option<String>,
+}
+
+impl BankSession {
+    fn capture(state: &State<AppState>, conn: &queries::Conn) -> Result<Self, String> {
+        Ok(Self { generation: state.ledger_generation.load(Ordering::Relaxed), entry: simplefin_entry(conn)? })
+    }
+
+    fn check(&self, current: &Self) -> Result<(), String> {
+        if self != current {
+            return Err("The file or bank connection changed while SimpleFIN was answering. No data was applied to the new connection.".into());
+        }
+        Ok(())
+    }
+
+    fn access(&self) -> Result<crate::simplefin::Access, String> {
+        let entry = self.entry.as_ref().ok_or("This file has no SimpleFIN connection. Connect it in Settings → Money → Bank sync.")?;
+        crate::simplefin::parse_access(&keyring::get_key_in(entry)?)
     }
 }
 
@@ -360,8 +376,7 @@ fn local_today() -> chrono::NaiveDate {
     chrono::Local::now().date_naive()
 }
 
-fn status_with(state: &State<AppState>, messages: Vec<String>) -> Result<crate::models::SimplefinStatus, String> {
-    let (_g, conn) = with_conn(state)?;
+fn status_with(conn: &queries::Conn, messages: Vec<String>) -> Result<crate::models::SimplefinStatus, String> {
     let entry = simplefin_entry(&conn)?.filter(|e| keyring::has_key_in(e));
     let server = entry
         .as_deref()
@@ -380,30 +395,57 @@ fn status_with(state: &State<AppState>, messages: Vec<String>) -> Result<crate::
 
 #[tauri::command(rename_all = "camelCase")]
 pub fn simplefin_status(state: State<AppState>) -> Result<crate::models::SimplefinStatus, String> {
-    status_with(&state, Vec::new())
+    let (_g, conn) = with_conn(&state)?;
+    status_with(&conn, Vec::new())
 }
 
 /// Ask SimpleFIN for its accounts and balances (no transactions) and record
 /// them. Counted against the day's requests. Returns SimpleFIN's own
 /// messages, which the screen must show.
-async fn simplefin_list_accounts(state: &State<'_, AppState>) -> Result<Vec<String>, String> {
-    let started_on = db_path_of(state)?;
-    let access = simplefin_access(state)?;
-    {
+async fn simplefin_list_accounts(state: &State<'_, AppState>, expected: Option<&BankSession>) -> Result<crate::models::SimplefinStatus, String> {
+    let (session, access) = {
         let (_g, conn) = with_conn(state)?;
+        let session = BankSession::capture(state, &conn)?;
+        if let Some(expected) = expected {
+            expected.check(&session)?;
+        }
+        let access = session.access()?;
         queries::take_simplefin_request(&conn, chrono::Utc::now().timestamp())?;
-    }
+        (session, access)
+    };
     // Balances only: the dates are not sent.
     let body = tauri::async_runtime::spawn_blocking(move || crate::simplefin::fetch_accounts(&access, 0, 0, true))
         .await
         .map_err(|_| "The request to SimpleFIN did not run. Try again.".to_string())??;
     let set = crate::simplefin::parse_account_set(&body)?;
     let (_g, conn) = with_conn(state)?;
-    if !crate::files::is_same(&db_path_of(state)?, &started_on) {
-        return Err("A different file was opened while SimpleFIN answered, so nothing was saved.".to_string());
-    }
+    session.check(&BankSession::capture(state, &conn)?)?;
     queries::upsert_simplefin_accounts(&conn, &set)?;
-    Ok(set.messages)
+    status_with(&conn, set.messages)
+}
+
+/// Called under the pool lock. Keep the old database entry until the
+/// keyring accepts the new credential, and discard it if the commit fails.
+fn save_bank_claim(
+    conn: &mut rusqlite::Connection,
+    started: &BankSession,
+    current: &BankSession,
+    save: impl FnOnce(&str) -> Result<(), String>,
+    forget: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<BankSession, String> {
+    started.check(current).map_err(|e| format!("{e} The setup token was used; make a new one to connect."))?;
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let entry = format!("simplefin:{}", queries::new_simplefin_connection_id(&tx)?);
+    // set_key_in can leave a session-only copy on failure; discard it too.
+    if save(&entry).is_err() {
+        forget(&entry)?;
+        return Err("SimpleFIN answered, but its credential could not be saved. Make a new setup token and try again.".into());
+    }
+    if let Err(e) = tx.commit() {
+        forget(&entry)?;
+        return Err(format!("Could not save the bank connection: {e}"));
+    }
+    Ok(BankSession { generation: started.generation, entry: Some(entry) })
 }
 
 /// Connect the open file: claim the setup token (which works once), keep the
@@ -419,35 +461,38 @@ pub async fn simplefin_connect(state: State<'_, AppState>, setup_token: String) 
     // Refuse before claiming when no file is open, or when it is already
     // connected here: a claimed token cannot be claimed again, and a second
     // connection would leave the first one's access working on the server.
-    {
-        let (_g, conn) = with_conn(&state)?;
-        if simplefin_entry(&conn)?.is_some_and(|e| keyring::has_key_in(&e)) {
+    let started = {
+        let (_guard, conn) = with_conn(&state)?;
+        let session = BankSession::capture(&state, &conn)?;
+        if session.entry.as_ref().is_some_and(|e| keyring::has_key_in(e)) {
             return Err("This file is already connected to SimpleFIN. Disconnect it first to use a new token.".to_string());
         }
-    }
+        session
+    };
     let access = tauri::async_runtime::spawn_blocking(move || crate::simplefin::claim(&claim_url))
         .await
         .map_err(|_| "The request to SimpleFIN did not run. Try again.".to_string())??;
     // Checked before it is kept: an access that is not https is refused here.
     crate::simplefin::parse_access(&access)?;
-    let entry = {
-        let (_g, conn) = with_conn(&state)?;
-        format!("simplefin:{}", queries::new_simplefin_connection_id(&conn)?)
+    let connected = {
+        let (_guard, mut conn) = with_conn(&state)?;
+        let current = BankSession::capture(&state, &conn)?;
+        save_bank_claim(&mut conn, &started, &current, |name| keyring::set_key_in(name, &access), keyring::delete_key_in)?
     };
-    keyring::set_key_in(&entry, &access)
-        .map_err(|_| "SimpleFIN connected, but this computer would not keep the connection. Make a new setup token and try again.".to_string())?;
-    // The account list is a convenience; the connection stands without it.
-    match simplefin_list_accounts(&state).await {
-        Ok(messages) => status_with(&state, messages),
-        Err(e) => status_with(&state, vec![format!("Connected, but the accounts could not be listed: {e}")]),
+    match simplefin_list_accounts(&state, Some(&connected)).await {
+        Ok(status) => Ok(status),
+        Err(e) => {
+            let (_guard, conn) = with_conn(&state)?;
+            connected.check(&BankSession::capture(&state, &conn)?)?;
+            status_with(&conn, vec![format!("Connected, but the accounts could not be listed: {e}")])
+        }
     }
 }
 
 /// Ask SimpleFIN again which accounts there are, without transactions.
 #[tauri::command(rename_all = "camelCase")]
 pub async fn simplefin_refresh_accounts(state: State<'_, AppState>) -> Result<crate::models::SimplefinStatus, String> {
-    let messages = simplefin_list_accounts(&state).await?;
-    status_with(&state, messages)
+    simplefin_list_accounts(&state, None).await
 }
 
 /// Say which currency a SimpleFIN account with a blank currency is in, or
@@ -475,20 +520,12 @@ pub fn simplefin_link(state: State<AppState>, sf_id: String, account_id: Option<
 /// account list leaves the file. Transactions already fetched stay.
 #[tauri::command(rename_all = "camelCase")]
 pub fn simplefin_disconnect(state: State<AppState>) -> Result<crate::models::SimplefinStatus, String> {
-    let entry = {
-        let (_g, conn) = with_conn(&state)?;
-        simplefin_entry(&conn)?
-    };
-    // The credential goes first: if Windows will not remove it, the links
-    // stay too, and the screen still says it is connected.
-    if let Some(e) = entry {
-        keyring::delete_key_in(&e)?;
+    let (_guard, conn) = with_conn(&state)?;
+    if let Some(entry) = simplefin_entry(&conn)? {
+        keyring::delete_key_in(&entry)?;
     }
-    {
-        let (_g, conn) = with_conn(&state)?;
-        queries::clear_simplefin(&conn)?;
-    }
-    simplefin_status(state)
+    queries::clear_simplefin(&conn)?;
+    status_with(&conn, Vec::new())
 }
 
 /// Get bank transactions: one request for every linked account, from a few
@@ -501,12 +538,12 @@ pub fn simplefin_disconnect(state: State<AppState>) -> Result<crate::models::Sim
 /// reach back for them again.
 #[tauri::command(rename_all = "camelCase")]
 pub async fn simplefin_sync(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<crate::models::SimplefinSync, String> {
-    let started_on = db_path_of(&state)?;
-    let access = simplefin_access(&state)?;
     let today = local_today();
-    let linked: Vec<Option<chrono::NaiveDate>> = {
+    let (session, access, windows) = {
         let (_g, conn) = with_conn(&state)?;
-        queries::list_simplefin_accounts(&conn)?
+        let session = BankSession::capture(&state, &conn)?;
+        let access = session.access()?;
+        let linked: Vec<Option<chrono::NaiveDate>> = queries::list_simplefin_accounts(&conn)?
             .into_iter()
             .filter_map(|a| a.account_id)
             .map(|id| {
@@ -521,19 +558,16 @@ pub async fn simplefin_sync(app: tauri::AppHandle, state: State<'_, AppState>) -
                 queries::latest_feed_date(&conn, &id)
                     .map(|d| d.and_then(|d| chrono::NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok()))
             })
-            .collect::<Result<_, String>>()?
-    };
-    if linked.is_empty() {
-        return Err("No SimpleFIN account is linked to a T-Money account yet. Pick one for each in the list first.".to_string());
-    }
-    // The earliest need decides the window; a never-fetched link needs it all.
-    let since = if linked.iter().any(Option::is_none) { None } else { linked.into_iter().flatten().min() };
-    let windows = crate::simplefin::request_windows(today, since);
-    let start = windows.first().map(|w| w.0).unwrap_or_default();
-    {
-        let (_g, conn) = with_conn(&state)?;
+            .collect::<Result<_, String>>()?;
+        if linked.is_empty() {
+            return Err("No SimpleFIN account is linked to a T-Money account yet. Pick one for each in the list first.".to_string());
+        }
+        let since = if linked.iter().any(Option::is_none) { None } else { linked.into_iter().flatten().min() };
+        let windows = crate::simplefin::request_windows(today, since);
         queries::take_simplefin_requests(&conn, chrono::Utc::now().timestamp(), windows.len() as u32)?;
-    }
+        (session, access, windows)
+    };
+    let start = windows.first().map(|w| w.0).unwrap_or_default();
     // Oldest first; each reply folded into the one before it.
     let mut set = crate::simplefin::AccountSet::default();
     for (s, e) in windows {
@@ -546,12 +580,9 @@ pub async fn simplefin_sync(app: tauri::AppHandle, state: State<'_, AppState>) -
     let from = crate::simplefin::utc_date(start).unwrap_or_default();
     let today_s = today.to_string();
     importing(&state, "get bank transactions", || {
-        let guard = state.pool.lock().map_err(|_| "state lock poisoned".to_string())?;
-        // The file may have been switched while SimpleFIN answered. Checked
-        // while holding the pool, so no switch can land before the write.
-        if !crate::files::is_same(&db_path_of(&state)?, &started_on) {
-            return Err("A different file was opened while SimpleFIN answered, so nothing was imported.".to_string());
-        }
+        let (guard, conn) = with_conn(&state)?;
+        session.check(&BankSession::capture(&state, &conn)?)?;
+        drop(conn);
         let pool = guard.as_ref().ok_or_else(|| NO_FILE.to_string())?;
         // Which account is importing, for the progress bar. A lost event
         // costs a frame of the bar, nothing more.
@@ -2017,6 +2048,7 @@ pub fn change_master_key(state: State<AppState>, new_key: String) -> Result<(), 
             .pool
             .lock()
             .map_err(|_| "state lock poisoned".to_string())?;
+        state.ledger_generation.fetch_add(1, Ordering::Relaxed);
         *guard = None;
     }
     if let Err(e) = pool::rekey_file(&db_path_of(&state)?, &old_key, &new_key) {
@@ -2187,7 +2219,8 @@ pub fn save_master_key(state: State<AppState>, path: String) -> Result<(), Strin
          Without it those files cannot be opened by anyone, including you.\r\n\
          Keep it somewhere separate from the backups themselves.\r\n"
     );
-    std::fs::write(&path, body).map_err(|e| format!("could not write {path}: {e}"))
+    crate::private_files::export_key(std::path::Path::new(&path), body.as_bytes())
+        .map_err(|e| format!("could not save the recovery key to {path}: {e}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -2263,6 +2296,7 @@ pub fn close_file(state: State<AppState>) -> Result<OpenFile, String> {
     }
     {
         let mut guard = state.pool.lock().map_err(|_| "state lock poisoned".to_string())?;
+        state.ledger_generation.fetch_add(1, Ordering::Relaxed);
         *guard = None;
     }
     // A different file is a different history, and no file is no history.
@@ -2370,6 +2404,7 @@ fn open_file_impl(state: &State<AppState>, path: String, create: bool, key: Opti
     // locked while a handle is open, and the two files can be the same one.
     let was_open = {
         let mut guard = state.pool.lock().map_err(|_| "state lock poisoned".to_string())?;
+        state.ledger_generation.fetch_add(1, Ordering::Relaxed);
         guard.take().is_some()
     };
     let pool = match pool::init_pool(&target, &key) {
@@ -2427,6 +2462,7 @@ fn open_file_impl(state: &State<AppState>, path: String, create: bool, key: Opti
         let mut slot = state.pool.lock().map_err(|_| "state lock poisoned".to_string())?;
         *state.db_path.lock().map_err(|_| "state lock poisoned".to_string())? = target.clone();
         *state.key_account.lock().map_err(|_| "state lock poisoned".to_string())? = account;
+        state.ledger_generation.fetch_add(1, Ordering::Relaxed);
         *slot = Some(pool);
     }
 
@@ -2616,6 +2652,7 @@ pub fn restore_database(
             .pool
             .lock()
             .map_err(|_| "state lock poisoned".to_string())?;
+        state.ledger_generation.fetch_add(1, Ordering::Relaxed);
         *guard = None;
     }
 
@@ -3329,23 +3366,17 @@ pub fn remove_attachment(state: State<AppState>, id: String) -> Result<(), Strin
     }
 }
 
-/// Write the attachment to a private temp folder and hand it to whatever
-/// the OS opens that kind of file with. The temp copy is named after the
-/// attachment and its id, so two receipts called `scan.pdf` do not fight.
+/// Open a privately staged copy in the operating system’s document viewer.
 #[tauri::command(rename_all = "camelCase")]
 pub fn open_attachment(state: State<AppState>, id: String) -> Result<String, String> {
     let (a, data) = {
         let (_g, conn) = with_conn(&state)?;
         queries::attachment_bytes(&conn, &id)?
     };
-    let dir = std::env::temp_dir().join("t-money").join("attachments").join(&a.id);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("could not make a temporary folder: {e}"))?;
-    let safe: String = a.name.chars().map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c }).collect();
-    let path = dir.join(safe);
-    std::fs::write(&path, &data).map_err(|e| format!("could not write {}: {e}", path.display()))?;
-    let shown = path.to_string_lossy().to_string();
-    tauri_plugin_opener::open_path(&path, None::<&str>).map_err(|e| format!("could not open {shown}: {e}"))?;
-    Ok(shown)
+    let preview = state.previews.open(&a.name, &data, |path| {
+        tauri_plugin_opener::open_path(path, None::<&str>).map_err(|e| format!("could not open preview: {e}"))
+    })?;
+    Ok(preview.to_string_lossy().into_owned())
 }
 
 /// Save a copy of the attachment where the user chose (the path comes from
@@ -3827,4 +3858,47 @@ mod key_tests {
         drop(slot);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[cfg(test)]
+mod bank_session_tests {
+    use super::BankSession;
+
+    #[test]
+    fn a_pending_bank_request_requires_both_its_ledger_and_its_connection() {
+        let session = |generation, entry: Option<&str>| BankSession { generation, entry: entry.map(str::to_string) };
+        assert!(session(1, None).check(&session(1, None)).is_ok());
+        assert!(session(1, None).check(&session(2, None)).is_err());
+        assert!(session(1, None).check(&session(1, Some("concurrent-connect"))).is_err());
+        assert!(session(1, Some("original")).check(&session(1, Some("replacement"))).is_err());
+        assert!(session(1, Some("original")).check(&session(1, None)).is_err());
+    }
+
+    #[test]
+    fn a_stale_claim_cannot_replace_a_ledger_connection_and_failed_storage_rolls_back() {
+        use super::save_bank_claim;
+        use crate::db::queries;
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE app_settings(key TEXT PRIMARY KEY, value TEXT, updated_at TEXT)").unwrap();
+        let old_id = queries::new_simplefin_connection_id(&db).unwrap();
+        let entry = Some(format!("simplefin:{old_id}"));
+        let started = BankSession { generation: 7, entry: entry.clone() };
+        let switched = BankSession { generation: 8, entry };
+        assert!(save_bank_claim(&mut db, &started, &switched, |_| panic!("unexpected keyring write"), |_| panic!("unexpected cleanup")).is_err());
+        assert_eq!(queries::simplefin_connection_id(&db).unwrap(), Some(old_id.clone()));
+
+        let attempted = std::cell::RefCell::new(None);
+        assert!(save_bank_claim(&mut db, &started, &started, |name| {
+            attempted.replace(Some(name.to_owned()));
+            Err("keyring offline".into())
+        }, |name| {
+            assert_eq!(attempted.borrow().as_deref(), Some(name));
+            Ok(())
+        }).is_err());
+        assert_eq!(queries::simplefin_connection_id(&db).unwrap(), Some(old_id));
+
+        let connected = save_bank_claim(&mut db, &started, &started, |_| Ok(()), |_| panic!("unexpected cleanup")).unwrap();
+        assert_eq!(connected.entry, queries::simplefin_connection_id(&db).unwrap().map(|id| format!("simplefin:{id}")));
+    }
+
 }
